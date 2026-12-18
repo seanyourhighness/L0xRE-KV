@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77", "wheel", "torch", "ninja"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "l0xre-kv"
+version = "0.1.0"
+description = "Host-backed attention and a GPU hot cache for vLLM V1"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "L0xRE"}]
+dependencies = ["psutil>=5.9", "torch==2.14.0"]
+
+[project.entry-points."vllm.general_plugins"]
+l0xre_kv = "l0xre_vllm.plugin:register"
+
+[project.urls]
+Repository = "https://github.com/seanyourhighness/L0xRE-KV"
+Issues = "https://github.com/seanyourhighness/L0xRE-KV/issues"
