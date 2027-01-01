@@ -4,6 +4,7 @@
 // Supports BF16, FP8 E4M3, and Q4_0 across head_dim in {64, 128, 256} and arbitrary GQA ratios.
 
 #include "l0xre_internal.cuh"
+#include "wavefit_splitk.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -1259,9 +1260,10 @@ l0xre_status_t l0xre_paged_sparse_attention_bf16(
         return L0XRE_ERR_INVALID_ARG;
     }
 
-    // Choose Split-K factor (auto saturates SMs at low-to-medium decode batches;
-    // keep k_splits=1 for bulk prefill >= 128 queries so BF16 Tensor Core Q-tiled fires,
-    // while short/decode batches never get locked into split_k=1)
+    // Choose Split-K factor via WaveFit (arXiv:2612.48034) wave-aware cost model using the
+    // GPU's cached CTA wave capacity (sm_count * active_blocks_per_sm). Keep k_splits=1 for
+    // bulk prefill >= 128 queries so BF16 Tensor Core Q-tiled prefill fires, and cap auto splits
+    // to preallocated Split-K scratch capacity so auto mode never reallocates under CUDA graphs.
     int32_t k_splits = params->split_k;
     if (k_splits <= 0) {
         if (params->num_queries >= 128 && (params->max_query_len == 0 || params->max_query_len >= 8)) {
@@ -1271,19 +1273,30 @@ l0xre_status_t l0xre_paged_sparse_attention_bf16(
             const int32_t q_tiles = (gqa + ATTN_GTILE - 1) / ATTN_GTILE;
             const int32_t base_ctas = pool->cfg.num_kv_heads * q_tiles * params->num_queries;
             const int32_t est_pages = d_selected_logical_pages ? params->max_selected_pages : params->max_blocks_per_seq;
-            if (base_ctas <= 16 && est_pages >= 128) {
-                k_splits = 32;
-            } else if (base_ctas <= 32 && est_pages >= 64) {
-                k_splits = 16;
-            } else if (base_ctas <= 64 && est_pages >= 32) {
-                k_splits = 8;
-            } else if (base_ctas <= 128 && est_pages >= 16) {
-                k_splits = 4;
-            } else if (base_ctas <= 256 && est_pages >= 16) {
-                k_splits = 2;
-            } else {
-                k_splits = 1;
-            }
+            // Express work in unified 16-token tiles while maintaining >= 4 pages per split (1/warp)
+            const int64_t est_tokens = int64_t(std::max<int32_t>(0, est_pages)) * int64_t(pool->cfg.block_size);
+            const int32_t work_tiles = int32_t(std::min<int64_t>(int64_t(INT32_MAX), (est_tokens + 15) / 16));
+            const int32_t min_tiles_per_split = std::max<int32_t>(
+                L0XRE_WAVEFIT_DEFAULT_MIN_WORK,
+                int32_t((int64_t(4) * int64_t(pool->cfg.block_size) + 15) / 16));
+            const int32_t scratch_max_s = l0xre_wavefit_scratch_max_splits(
+                pool->splitk_o_cap_floats,
+                pool->splitk_ml_cap_elems,
+                params->num_queries,
+                params->num_q_heads,
+                pool->cfg.head_dim,
+                MAX_SPARSE_SPLIT_K);
+            const int32_t wave_cap = pool->wave_cap_sparse > 0
+                ? pool->wave_cap_sparse
+                : (std::max<int32_t>(1, pool->sm_count) * 4);
+            k_splits = l0xre_wavefit_select_splits_impl(
+                base_ctas,
+                work_tiles,
+                min_tiles_per_split,
+                scratch_max_s,
+                wave_cap,
+                0,
+                1);
         }
     }
     k_splits = std::max(1, std::min(MAX_SPARSE_SPLIT_K, k_splits));
@@ -1362,4 +1375,56 @@ l0xre_status_t l0xre_launch_hot_promote_compact(l0xre_layer_pool_t * pool, cudaS
         pool->promote_max_queue,
         pool->stats_dev);
     return cudaGetLastError() == cudaSuccess ? L0XRE_OK : L0XRE_ERR_CUDA;
+}
+
+namespace {
+
+template <int HEAD_DIM, l0xre_kv_format_t FMT, bool HOT_ENABLED>
+int32_t query_sparse_bpsm() {
+    int bpsm = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &bpsm,
+            l0xre_paged_sparse_fattn_kernel<HEAD_DIM, FMT, HOT_ENABLED, true>,
+            32 * ATTN_NWARPS,
+            0) != cudaSuccess || bpsm <= 0) {
+        (void) cudaGetLastError();
+        return 4;
+    }
+    return bpsm;
+}
+
+template <int HEAD_DIM, l0xre_kv_format_t FMT>
+int32_t query_sparse_bpsm_hot(bool hot) {
+    return hot ? query_sparse_bpsm<HEAD_DIM, FMT, true>()
+               : query_sparse_bpsm<HEAD_DIM, FMT, false>();
+}
+
+template <int HEAD_DIM>
+int32_t query_sparse_bpsm_fmt(l0xre_kv_format_t fmt, bool hot) {
+    switch (fmt) {
+        case L0XRE_KV_FMT_BF16:         return query_sparse_bpsm_hot<HEAD_DIM, L0XRE_KV_FMT_BF16>(hot);
+        case L0XRE_KV_FMT_FP8_E4M3:     return query_sparse_bpsm_hot<HEAD_DIM, L0XRE_KV_FMT_FP8_E4M3>(hot);
+        case L0XRE_KV_FMT_Q4_0:         return query_sparse_bpsm_hot<HEAD_DIM, L0XRE_KV_FMT_Q4_0>(hot);
+        case L0XRE_KV_FMT_NVFP4:        return query_sparse_bpsm_hot<HEAD_DIM, L0XRE_KV_FMT_NVFP4>(hot);
+        case L0XRE_KV_FMT_NVFP4_SCALED: return query_sparse_bpsm_hot<HEAD_DIM, L0XRE_KV_FMT_NVFP4_SCALED>(hot);
+        default:                        return 4;
+    }
+}
+
+} // namespace
+
+int32_t l0xre_query_sparse_attn_wave_capacity(const l0xre_layer_pool_t * pool) {
+    if (!pool) {
+        return 256;
+    }
+    const int32_t sms = std::max<int32_t>(1, pool->sm_count);
+    const bool hot = (pool->hot_blocks > 0);
+    int32_t bpsm = 4;
+    switch (pool->cfg.head_dim) {
+        case 64:  bpsm = query_sparse_bpsm_fmt<64>(pool->cfg.kv_format, hot); break;
+        case 128: bpsm = query_sparse_bpsm_fmt<128>(pool->cfg.kv_format, hot); break;
+        case 256: bpsm = query_sparse_bpsm_fmt<256>(pool->cfg.kv_format, hot); break;
+        default:  bpsm = 4; break;
+    }
+    return sms * std::max<int32_t>(1, bpsm);
 }

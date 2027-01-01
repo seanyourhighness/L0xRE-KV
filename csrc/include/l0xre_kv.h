@@ -79,6 +79,18 @@ size_t l0xre_kv_page_bytes(l0xre_kv_format_t fmt, int32_t block_size, int32_t nu
 // executes Blackwell native FP4 PTX (`cvt.rn.*.e2m1x2`), else 0 (portable path).
 int32_t l0xre_has_native_fp4_ptx(int32_t device_id);
 
+// WaveFit (arXiv:2612.48034) wave-aware Split-K selector used when split_k == 0 (auto).
+// Pure deterministic host helper exposed for introspection and unit testing across GPU SM counts.
+// `work_units` is measured in 16-token KV tiles; `max_splits` is clamped to [1, 64].
+int32_t l0xre_wavefit_select_splits(
+        int32_t base_ctas,
+        int32_t work_units,
+        int32_t min_work_per_split,
+        int32_t max_splits,
+        int32_t wave_capacity_ctas,
+        int32_t require_pow2,
+        int32_t min_splits);
+
 // Lifecycle
 l0xre_status_t l0xre_layer_pool_create(const l0xre_layer_config_t * cfg, l0xre_layer_pool_t ** out_pool);
 void           l0xre_layer_pool_destroy(l0xre_layer_pool_t * pool);

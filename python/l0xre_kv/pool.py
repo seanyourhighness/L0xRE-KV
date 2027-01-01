@@ -37,6 +37,30 @@ def kv_page_bytes(kv_format: str, block_size: int, num_kv_heads: int, head_dim: 
     return int(_C.kv_page_bytes(kv_format, block_size, num_kv_heads, head_dim))
 
 
+def select_wavefit_splits(
+    base_ctas: int,
+    work_units: int,
+    *,
+    min_work_per_split: int = 4,
+    max_splits: int = 64,
+    wave_capacity_ctas: int = 256,
+    require_pow2: bool = False,
+    min_splits: int = 1,
+) -> int:
+    """WaveFit (arXiv:2612.48034) wave-aware Split-K selector."""
+    return int(
+        _C.wavefit_select_splits(
+            int(base_ctas),
+            int(work_units),
+            int(min_work_per_split),
+            int(max_splits),
+            int(wave_capacity_ctas),
+            bool(require_pow2),
+            int(min_splits),
+        )
+    )
+
+
 def expand_query_metadata(
     query_start_loc: torch.Tensor,
     seq_lens: torch.Tensor,

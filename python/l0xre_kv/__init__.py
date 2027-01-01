@@ -6,6 +6,7 @@ from l0xre_kv.pool import (
     L0xREPoolConfig,
     expand_query_metadata,
     kv_page_bytes,
+    select_wavefit_splits,
 )
 
 __all__ = [
@@ -13,4 +14,5 @@ __all__ = [
     "L0xREPoolConfig",
     "expand_query_metadata",
     "kv_page_bytes",
+    "select_wavefit_splits",
 ]
