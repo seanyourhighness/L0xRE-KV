@@ -50,6 +50,59 @@ def expand_query_metadata(
     )
 
 
+@dataclass(frozen=True)
+class L0xRERouteLeaseConfig:
+    max_seqs: int
+    max_q_heads: int
+    max_top_k_pages: int
+    slack_pages: int = 32
+    max_new_pages: int = 16
+
+
+class L0xRERouteLease:
+    """Owns device-resident certified sparse-route lease state (Rebase / Lease)."""
+
+    def __init__(self, pool: L0xRELayerPool, cfg: L0xRERouteLeaseConfig) -> None:
+        self._pool = pool
+        self.cfg = cfg
+        self._handle: int = int(
+            _C.route_lease_create(
+                pool.handle,
+                cfg.max_seqs,
+                cfg.max_q_heads,
+                cfg.max_top_k_pages,
+                cfg.slack_pages,
+                cfg.max_new_pages,
+            )
+        )
+
+    @property
+    def handle(self) -> int:
+        if self._handle == 0:
+            raise RuntimeError("L0xRERouteLease has been destroyed")
+        return self._handle
+
+    def invalidate(self, seq_ids: torch.Tensor | None = None) -> None:
+        _C.route_lease_invalidate(self.handle, seq_ids)
+
+    def stats(self) -> dict[str, int]:
+        return _C.route_lease_stats(self.handle)
+
+    def reset_stats(self) -> None:
+        _C.route_lease_reset_stats(self.handle)
+
+    def close(self) -> None:
+        if self._handle != 0:
+            _C.route_lease_destroy(self._handle)
+            self._handle = 0
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 class L0xRELayerPool:
     """Owns one layer's host-mapped KV pool, 4-way VRAM hot cache, and page landmarks."""
 
@@ -125,6 +178,39 @@ class L0xRELayerPool:
     ) -> None:
         _C.select_pages_universal(
             self.handle,
+            query,
+            block_tables,
+            query_seq_idx,
+            query_positions,
+            sink_pages,
+            window_pages,
+            top_k_pages,
+            dense_threshold_pages,
+            selected_logical_pages,
+            selected_counts,
+        )
+
+    def create_route_lease(self, cfg: L0xRERouteLeaseConfig) -> L0xRERouteLease:
+        return L0xRERouteLease(self, cfg)
+
+    def select_pages_leased(
+        self,
+        lease: L0xRERouteLease,
+        query: torch.Tensor,
+        block_tables: torch.Tensor,
+        query_seq_idx: torch.Tensor,
+        query_positions: torch.Tensor,
+        *,
+        sink_pages: int,
+        window_pages: int,
+        top_k_pages: int,
+        dense_threshold_pages: int,
+        selected_logical_pages: torch.Tensor,
+        selected_counts: torch.Tensor,
+    ) -> None:
+        _C.select_pages_leased(
+            self.handle,
+            lease.handle,
             query,
             block_tables,
             query_seq_idx,

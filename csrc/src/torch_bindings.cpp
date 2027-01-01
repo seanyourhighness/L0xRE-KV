@@ -5,9 +5,11 @@
 #include "ple_fast_gather.h"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -209,6 +211,160 @@ void py_select_pages_universal(
             selected_counts.data_ptr<int32_t>(),
             stream),
         "l0xre_select_pages_universal_bf16");
+}
+
+int32_t checked_i32_lease(int64_t v, const char * name) {
+    TORCH_CHECK(
+        v >= int64_t(std::numeric_limits<int32_t>::min()) &&
+        v <= int64_t(std::numeric_limits<int32_t>::max()),
+        name, " out of int32 range: ", v);
+    return int32_t(v);
+}
+
+int64_t py_route_lease_create(
+        int64_t pool_handle,
+        int64_t max_seqs,
+        int64_t max_q_heads,
+        int64_t max_top_k_pages,
+        int64_t slack_pages,
+        int64_t max_new_pages) {
+    auto * pool = reinterpret_cast<const l0xre_layer_pool_t *>(pool_handle);
+    l0xre_route_lease_config_t cfg{};
+    cfg.max_seqs = checked_i32_lease(max_seqs, "max_seqs");
+    cfg.max_q_heads = checked_i32_lease(max_q_heads, "max_q_heads");
+    cfg.max_top_k_pages = checked_i32_lease(max_top_k_pages, "max_top_k_pages");
+    cfg.slack_pages = checked_i32_lease(slack_pages, "slack_pages");
+    cfg.max_new_pages = checked_i32_lease(max_new_pages, "max_new_pages");
+    l0xre_route_lease_t * lease = nullptr;
+    check_status(l0xre_route_lease_create(pool, &cfg, &lease), "l0xre_route_lease_create");
+    return reinterpret_cast<int64_t>(lease);
+}
+
+void py_route_lease_destroy(int64_t handle) {
+    if (handle != 0) {
+        l0xre_route_lease_destroy(reinterpret_cast<l0xre_route_lease_t *>(handle));
+    }
+}
+
+void py_route_lease_invalidate(int64_t handle, const c10::optional<torch::Tensor> & seq_ids) {
+    auto * lease = reinterpret_cast<l0xre_route_lease_t *>(handle);
+    TORCH_CHECK(lease != nullptr, "null lease handle");
+    const int32_t dev_id = l0xre_route_lease_device_id(lease);
+    TORCH_CHECK(dev_id >= 0, "invalid lease device_id");
+    const int32_t * ids_ptr = nullptr;
+    int32_t n = 0;
+    if (seq_ids.has_value()) {
+        TORCH_CHECK(seq_ids->is_cuda() && seq_ids->dtype() == torch::kInt32 && seq_ids->is_contiguous(),
+                    "seq_ids must be contiguous int32 CUDA tensor");
+        TORCH_CHECK(seq_ids->device().index() == dev_id,
+                    "seq_ids must reside on the same CUDA device as the lease");
+        ids_ptr = seq_ids->data_ptr<int32_t>();
+        n = checked_i32_lease(seq_ids->numel(), "seq_ids.numel()");
+    }
+    const at::cuda::CUDAGuard device_guard(dev_id);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    check_status(l0xre_route_lease_invalidate(lease, ids_ptr, n, stream), "l0xre_route_lease_invalidate");
+}
+
+py::dict py_route_lease_stats(int64_t handle) {
+    auto * lease = reinterpret_cast<const l0xre_route_lease_t *>(handle);
+    l0xre_route_lease_stats_t s{};
+    check_status(l0xre_route_lease_get_stats(lease, &s), "l0xre_route_lease_get_stats");
+    py::dict d;
+    d["hits"] = s.hits;
+    d["misses"] = s.misses;
+    d["dense_skips"] = s.dense_skips;
+    d["pages_scored_leased"] = s.pages_scored_leased;
+    d["pages_scored_full"] = s.pages_scored_full;
+    return d;
+}
+
+void py_route_lease_reset_stats(int64_t handle) {
+    auto * lease = reinterpret_cast<l0xre_route_lease_t *>(handle);
+    check_status(l0xre_route_lease_reset_stats(lease), "l0xre_route_lease_reset_stats");
+}
+
+void py_select_pages_leased(
+        int64_t pool_handle,
+        int64_t lease_handle,
+        const torch::Tensor & query,
+        const torch::Tensor & block_tables,
+        const torch::Tensor & query_seq_idx,
+        const torch::Tensor & query_positions,
+        int64_t sink_pages,
+        int64_t window_pages,
+        int64_t top_k_pages,
+        int64_t dense_threshold_pages,
+        torch::Tensor & selected_logical_pages,
+        torch::Tensor & selected_counts) {
+    auto * pool = reinterpret_cast<l0xre_layer_pool_t *>(pool_handle);
+    auto * lease = reinterpret_cast<l0xre_route_lease_t *>(lease_handle);
+    TORCH_CHECK(pool != nullptr && lease != nullptr, "null pool or lease handle");
+    TORCH_CHECK(query.is_cuda() && query.dtype() == torch::kBFloat16 && query.dim() == 3, "query must be 3D bf16 CUDA");
+    TORCH_CHECK(query.stride(1) == query.size(2) && query.stride(2) == 1, "query last two dims must be contiguous");
+    TORCH_CHECK(block_tables.is_cuda() && block_tables.dtype() == torch::kInt32 && block_tables.is_contiguous() && block_tables.dim() == 2);
+    TORCH_CHECK(query_seq_idx.is_cuda() && query_seq_idx.dtype() == torch::kInt32 &&
+                query_seq_idx.is_contiguous() && query_seq_idx.dim() == 1,
+                "query_seq_idx must be 1D contiguous int32 CUDA");
+    TORCH_CHECK(query_positions.is_cuda() && query_positions.dtype() == torch::kInt32 &&
+                query_positions.is_contiguous() && query_positions.dim() == 1,
+                "query_positions must be 1D contiguous int32 CUDA");
+    TORCH_CHECK(selected_logical_pages.is_cuda() && selected_logical_pages.dtype() == torch::kInt32 &&
+                selected_logical_pages.is_contiguous() && selected_logical_pages.dim() == 3);
+    TORCH_CHECK(selected_counts.is_cuda() && selected_counts.dtype() == torch::kInt32 &&
+                selected_counts.is_contiguous() && selected_counts.dim() == 2);
+    l0xre_layer_config_t pcfg{};
+    check_status(l0xre_layer_pool_get_config(pool, &pcfg), "l0xre_layer_pool_get_config");
+    const auto dev = query.device();
+    TORCH_CHECK(dev.index() == pcfg.device_id,
+                "query device does not match pool device_id");
+    TORCH_CHECK(block_tables.device() == dev && query_seq_idx.device() == dev &&
+                query_positions.device() == dev && selected_logical_pages.device() == dev &&
+                selected_counts.device() == dev,
+                "all tensors must reside on the same CUDA device");
+    TORCH_CHECK(query.size(2) == pcfg.head_dim,
+                "query head_dim does not match pool head_dim");
+    TORCH_CHECK(selected_logical_pages.size(1) == pcfg.num_kv_heads &&
+                selected_counts.size(1) == pcfg.num_kv_heads,
+                "selected_logical_pages/selected_counts dim 1 must equal pool num_kv_heads");
+    TORCH_CHECK(query.stride(0) >= query.size(1) * query.size(2),
+                "query outer stride must be at least num_q_heads * head_dim");
+    TORCH_CHECK(query_seq_idx.numel() >= query.size(0) && query_positions.numel() >= query.size(0),
+                "query_seq_idx/query_positions shorter than num_queries");
+    TORCH_CHECK(selected_logical_pages.size(0) >= query.size(0) && selected_counts.size(0) >= query.size(0),
+                "selected_logical_pages/selected_counts dim 0 shorter than num_queries");
+    TORCH_CHECK(sink_pages >= 0 && window_pages >= 0 && top_k_pages >= 0 && dense_threshold_pages >= 0,
+                "page budgets must be non-negative");
+
+    const at::cuda::CUDAGuard device_guard(dev);
+
+    l0xre_select_params_t params{};
+    params.num_queries = checked_i32_lease(query.size(0), "num_queries");
+    params.num_q_heads = checked_i32_lease(query.size(1), "num_q_heads");
+    params.max_blocks_per_seq = checked_i32_lease(block_tables.size(1), "max_blocks_per_seq");
+    params.sink_pages = checked_i32_lease(sink_pages, "sink_pages");
+    params.window_pages = checked_i32_lease(window_pages, "window_pages");
+    params.top_k_pages = checked_i32_lease(top_k_pages, "top_k_pages");
+    params.dense_threshold_pages = checked_i32_lease(dense_threshold_pages, "dense_threshold_pages");
+    params.max_selected_pages = checked_i32_lease(selected_logical_pages.size(2), "max_selected_pages");
+
+    TORCH_CHECK(block_tables.size(0) > 0, "block_tables must have at least 1 sequence row");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    check_status(
+        l0xre_select_pages_leased_bf16(
+            pool,
+            lease,
+            query.data_ptr(),
+            checked_i32_lease(query.stride(0), "query.stride(0)"),
+            block_tables.data_ptr<int32_t>(),
+            checked_i32_lease(block_tables.size(0), "block_tables.size(0)"),
+            query_seq_idx.data_ptr<int32_t>(),
+            query_positions.data_ptr<int32_t>(),
+            &params,
+            selected_logical_pages.data_ptr<int32_t>(),
+            selected_counts.data_ptr<int32_t>(),
+            stream),
+        "l0xre_select_pages_leased_bf16");
 }
 
 void py_paged_sparse_attention(
@@ -713,6 +869,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("admit_mode") = 0,
         "Write BF16 K/V into host pool + hot cache + VRAM landmarks");
     m.def("select_pages_universal", &py_select_pages_universal, "Universal Quest-style per-KV-head sparse page selection");
+    m.def("route_lease_create", &py_route_lease_create, "Create certified exact sparse-route lease state (Rebase/Lease)");
+    m.def("route_lease_destroy", &py_route_lease_destroy, "Destroy sparse-route lease state");
+    m.def(
+        "route_lease_invalidate",
+        &py_route_lease_invalidate,
+        py::arg("handle"),
+        py::arg("seq_ids") = py::none(),
+        "Invalidate specific sequence slots or all lease slots");
+    m.def("route_lease_stats", &py_route_lease_stats, "Get certified route lease hit/miss/pages-scored stats");
+    m.def("route_lease_reset_stats", &py_route_lease_reset_stats, "Reset certified route lease stats");
+    m.def("select_pages_leased", &py_select_pages_leased, "Certified exact sparse page selection with Rebase/Lease reuse");
     m.def(
         "paged_sparse_attention",
         &py_paged_sparse_attention,

@@ -135,6 +135,7 @@ __global__ void l0xre_kv_write_and_index_kernel(
         int32_t hot_ways,
         __half * __restrict__ k_min,
         __half * __restrict__ k_max,
+        uint32_t * __restrict__ lm_block_ver,
         l0xre_hot_stats_t * __restrict__ stats,
         bool writeback_hot_only,
         uint32_t * __restrict__ dirty_bm,
@@ -167,6 +168,9 @@ __global__ void l0xre_kv_write_and_index_kernel(
         const size_t lm_idx = (size_t(block_id) * size_t(num_kv_heads) + size_t(h_kv)) * HEAD_DIM + tid;
         l0xre_atomic_min_half(&k_min[lm_idx], kf);
         l0xre_atomic_max_half(&k_max[lm_idx], kf);
+        if (tid == 0 && h_kv == 0 && lm_block_ver) {
+            atomicAdd(&lm_block_ver[block_id], 1u);
+        }
     }
 
     // Check if this page is currently resident in VRAM hot cache (write-through or staged write-back!)
@@ -514,7 +518,7 @@ l0xre_status_t launch_kv_write_fmt(
                 pool->host_k.dev_ptr, pool->host_v.dev_ptr,
                 pool->hot_k, pool->hot_v, pool->hot_tags,
                 pool->pin_blocks, pool->num_sets, pool->hot_ways,
-                pool->k_min, pool->k_max, pool->stats_dev,
+                pool->k_min, pool->k_max, pool->lm_block_ver, pool->stats_dev,
                 writeback_hot_only, pool->promote_bm, pool->promote_count,
                 pool->promote_slots, pool->promote_blocks, pool->promote_max_queue);
             break;
@@ -526,7 +530,7 @@ l0xre_status_t launch_kv_write_fmt(
                 pool->host_k.dev_ptr, pool->host_v.dev_ptr,
                 pool->hot_k, pool->hot_v, pool->hot_tags,
                 pool->pin_blocks, pool->num_sets, pool->hot_ways,
-                pool->k_min, pool->k_max, pool->stats_dev,
+                pool->k_min, pool->k_max, pool->lm_block_ver, pool->stats_dev,
                 writeback_hot_only, pool->promote_bm, pool->promote_count,
                 pool->promote_slots, pool->promote_blocks, pool->promote_max_queue);
             break;
@@ -538,7 +542,7 @@ l0xre_status_t launch_kv_write_fmt(
                 pool->host_k.dev_ptr, pool->host_v.dev_ptr,
                 pool->hot_k, pool->hot_v, pool->hot_tags,
                 pool->pin_blocks, pool->num_sets, pool->hot_ways,
-                pool->k_min, pool->k_max, pool->stats_dev,
+                pool->k_min, pool->k_max, pool->lm_block_ver, pool->stats_dev,
                 writeback_hot_only, pool->promote_bm, pool->promote_count,
                 pool->promote_slots, pool->promote_blocks, pool->promote_max_queue);
             break;
@@ -550,7 +554,7 @@ l0xre_status_t launch_kv_write_fmt(
                 pool->host_k.dev_ptr, pool->host_v.dev_ptr,
                 pool->hot_k, pool->hot_v, pool->hot_tags,
                 pool->pin_blocks, pool->num_sets, pool->hot_ways,
-                pool->k_min, pool->k_max, pool->stats_dev,
+                pool->k_min, pool->k_max, pool->lm_block_ver, pool->stats_dev,
                 writeback_hot_only, pool->promote_bm, pool->promote_count,
                 pool->promote_slots, pool->promote_blocks, pool->promote_max_queue);
             break;
@@ -562,7 +566,7 @@ l0xre_status_t launch_kv_write_fmt(
                 pool->host_k.dev_ptr, pool->host_v.dev_ptr,
                 pool->hot_k, pool->hot_v, pool->hot_tags,
                 pool->pin_blocks, pool->num_sets, pool->hot_ways,
-                pool->k_min, pool->k_max, pool->stats_dev,
+                pool->k_min, pool->k_max, pool->lm_block_ver, pool->stats_dev,
                 writeback_hot_only, pool->promote_bm, pool->promote_count,
                 pool->promote_slots, pool->promote_blocks, pool->promote_max_queue);
             break;

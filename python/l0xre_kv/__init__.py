@@ -4,6 +4,8 @@
 from l0xre_kv.pool import (
     L0xRELayerPool,
     L0xREPoolConfig,
+    L0xRERouteLease,
+    L0xRERouteLeaseConfig,
     expand_query_metadata,
     kv_page_bytes,
 )
@@ -11,6 +13,8 @@ from l0xre_kv.pool import (
 __all__ = [
     "L0xRELayerPool",
     "L0xREPoolConfig",
+    "L0xRERouteLease",
+    "L0xRERouteLeaseConfig",
     "expand_query_metadata",
     "kv_page_bytes",
 ]
