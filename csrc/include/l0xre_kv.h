@@ -305,6 +305,73 @@ l0xre_status_t l0xre_qsa_idx_nvfp4_score_prefill_bf16(
         int32_t logits_width,
         cudaStream_t stream);
 
+// Step 4b: MappedAttention (arXiv:2612.30315) causal virtual-page builder & two-stage
+// coarse-to-fine NVFP4 QSA decode scorer.
+// Groups similar compressed keys within causal local span windows (without moving KV cache)
+// into virtual pages of `vp_size` keys with 72B NVFP4 centroid keys, then runs coarse Tensor
+// Core scoring over virtual pages followed by fine Tensor Core scoring over only the top-M
+// virtual pages' member columns plus the ungrouped causal tail.
+// `d_vp_meta` is an input/output tensor of shape [num_reqs, 2] int32 storing
+// {built_vpages, built_window_vpages}. On `first_window > 0` incremental calls, each request
+// trusts prior `d_vp_meta[req]` when `prev_window_vpages == window_vpages` and rewinds only to
+// `min(first_window, prev_built_vpages / window_vpages)`. Callers MUST zero `d_vp_meta[req]`
+// (or pass `first_window = 0`) whenever a request slot is reused or its page table is remapped.
+// Supported launch bounds: `num_reqs <= 65535`, `window_vpages in [1, 64 / vp_size]`, and
+// `max_out_cols > 0`.
+// Note: Stage 1b prioritizes the most recent causal tail columns within `max_out_cols` and
+// truncates virtual-page selection if `max_out_cols < top_m_vpages * vp_size + tail_cols`.
+// Invalid or unused padded slots in `d_out_cols` / `d_out_logits` are filled with `-1` / `-INFINITY`.
+l0xre_status_t l0xre_qsa_idx_nvfp4_build_vpages(
+        const void * d_k_cache_u8,             // [num_blocks, page_size, 1, 72] uint8
+        int32_t num_blocks,
+        int64_t cache_block_stride,
+        int64_t cache_slot_stride,
+        const int32_t * d_page_table,          // [num_reqs, page_table_width]
+        int64_t pt_stride_req,
+        const int32_t * d_num_cols_per_req,    // [num_reqs] finalized logical columns per req
+        void * d_vp_k_cache_u8,                // [num_reqs, max_vpages, 1, 72] uint8 contiguous
+        int32_t * d_vp_members,                // [num_reqs, max_vpages, vp_size] int32 contiguous
+        int32_t * d_vp_meta,                   // [num_reqs, 2] int32 output {built_vp_count, window_vpages}
+        int32_t num_reqs,
+        int32_t page_size,
+        int32_t page_table_width,
+        int32_t max_vpages,
+        int32_t vp_size,                       // 8, 16, or 32
+        int32_t window_vpages,                 // virtual pages grouped per causal span window (vp_size * window_vpages <= 64)
+        int32_t first_window,                  // first window index to build (0 = full build; >0 = incremental)
+        float   adj_bonus,                     // finite local adjacency similarity bonus (e.g. 0.15)
+        cudaStream_t stream);
+
+l0xre_status_t l0xre_qsa_idx_nvfp4_score_mapped_decode_bf16(
+        const void * d_q_bf16,                 // [num_reqs * decode_query_len, num_heads, 128] (16B aligned)
+        int64_t q_stride_tok,                  // multiple of 8 BF16 elems (16B aligned)
+        int64_t q_stride_h,                    // multiple of 8 BF16 elems (16B aligned)
+        int32_t num_heads,                     // 4 or 8
+        const void * d_k_cache_u8,             // [num_blocks, page_size, 1, 72] uint8
+        int32_t num_blocks,
+        int64_t cache_block_stride,
+        int64_t cache_slot_stride,
+        const int32_t * d_page_table,          // [num_reqs, page_table_width]
+        int64_t pt_stride_req,
+        const void * d_vp_k_cache_u8,          // [num_reqs, max_vpages, 1, 72] uint8 contiguous
+        const int32_t * d_vp_members,          // [num_reqs, max_vpages, vp_size] int32 contiguous
+        const int32_t * d_vp_meta,             // [num_reqs, 2] int32 {built_vp_count, window_vpages}
+        const int32_t * d_visible_blocks,      // [num_reqs * decode_query_len]
+        float * d_coarse_scores,               // [num_reqs * decode_query_len, max_vpages] scratch
+        int32_t * d_selected_vpages,           // [num_reqs * decode_query_len, top_m_vpages] scratch
+        int32_t * d_out_cols,                  // [num_reqs * decode_query_len, max_out_cols] int32 compact candidate cols
+        float * d_out_logits,                  // [num_reqs * decode_query_len, max_out_cols] float32 exact NVFP4 logits
+        int32_t * d_out_counts,                // [num_reqs * decode_query_len] int32 valid output count per row
+        int32_t num_reqs,
+        int32_t decode_query_len,
+        int32_t page_size,
+        int32_t page_table_width,
+        int32_t max_vpages,
+        int32_t vp_size,
+        int32_t top_m_vpages,
+        int32_t max_out_cols,
+        cudaStream_t stream);
+
 // Step 5: Host-offloaded cold Mamba/GDN prefix checkpoint backing pool + batched DMA.
 typedef struct l0xre_mamba_pool l0xre_mamba_pool_t;
 
